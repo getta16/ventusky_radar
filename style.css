@@ -164,3 +164,5 @@ td i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margi
 body.capturing .vt-boundary, body.capturing .vt-tip { visibility: hidden !important; }
 body.capturing .vt-wrap { border-radius: 0; }
 select:disabled { opacity: .5; }
+
+.chart .cmp { fill: #2f9e44; stroke: #fff; stroke-width: 1.5; pointer-events: none; }

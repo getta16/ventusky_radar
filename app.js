@@ -17,7 +17,7 @@
   const dayDiff = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 864e5);
   const thDate = (d, long) => new Date(d + 'T00:00:00Z').toLocaleDateString('th-TH', long ? { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' } : { day: 'numeric', month: 'short', timeZone: 'UTC' });
   const FC_MAX = 15; // Open-Meteo พยากรณ์ได้ 16 วันรวมวันนี้
-  const ARCHIVE_CUTOFF = addDays(today, -60); // เก่ากว่านี้ใช้ ERA5 (archive API)
+  const ARCHIVE_CUTOFF = addDays(today, -58); // เก่ากว่านี้ใช้ ERA5 (archive API) · Forecast API มีข้อมูลย้อนหลังราว 60 วัน วันที่ 60 ขาดบางชั่วโมง จึงเผื่อไว้ 2 วัน
 
   // ---------- เตรียมข้อมูลขอบเขต ----------
   function ringArea(r) { let s = 0; for (let i = 0, j = r.length - 1; i < r.length; j = i++) s += (r[j][0] - r[i][0]) * (r[j][1] + r[i][1]); return s / 2; }
@@ -206,7 +206,7 @@
       const a = byId.get(id), c = colorOf(id), d = pathOf(a);
       out += `<g class="sel${id === state.active ? ' active' : ''}"><path d="${d}" class="halo"/><path d="${d}" class="line" stroke="${c}" fill="${c}" fill-rule="evenodd"/></g>`;
     }
-    if ($('show-pts').checked && $('source').value === 'api') {
+    if ($('show-pts').checked && isApi()) {
       const max = maxPtTotal();
       for (const id of state.selected) {
         // แสดงจุดกริดเฉพาะพื้นที่ที่คำนวณฝนด้วย Open-Meteo เสร็จแล้ว (ตอนเพิ่งเลือกพื้นที่ยังไม่แสดง)
@@ -413,13 +413,23 @@
 
   // ช่วงข้อมูล: เก่ากว่า 60 วันใช้ ERA5 (ระบุ models=era5 ชัดเจน กริด 0.25°) ที่เหลือใช้แบบจำลองที่เลือก
   const ARCHIVE_URL = 'https://archive-api.open-meteo.com/v1/archive', FORECAST_URL = 'https://api.open-meteo.com/v1/forecast';
+  // โหมด "ตรงกับ Ventusky": Ventusky (Automatic) ในไทยแสดงฝนจาก ICON global ของ DWD ทั้งอดีตและพยากรณ์ (ไม่ใช่ ERA5)
+  // → ใช้ icon_global จาก Forecast API (2 วันล่าสุดและพยากรณ์) และ Historical Forecast API (ก่อนหน้านั้น ต่อผลพยากรณ์ช่วงต้นของแต่ละรอบ ตั้งแต่ ธ.ค. 2565)
+  const HIST_URL = 'https://historical-forecast-api.open-meteo.com/v1/forecast';
+  // Forecast API มีค่า ICON ย้อนหลังแค่ ~60 วัน (ก่อนหน้านั้นเป็น null แม้ไม่ error) จึงใช้ Historical Forecast API ถึง 2 วันก่อน แล้วต่อด้วย Forecast API
+  const VT_MODEL = 'icon_global', VT_MIN = '2022-12-01', FC_PAST = addDays(today, -2);
   function segmentsFor(s, e, model) {
     const segs = [];
+    if (model === VT_MODEL && isVt()) {
+      if (s < FC_PAST) segs.push({ base: HIST_URL, s, e: e < FC_PAST ? e : addDays(FC_PAST, -1), model });
+      if (e >= FC_PAST) segs.push({ base: FORECAST_URL, s: s > FC_PAST ? s : FC_PAST, e, model });
+      return segs;
+    }
     if (s < ARCHIVE_CUTOFF) segs.push({ base: ARCHIVE_URL, s, e: e < ARCHIVE_CUTOFF ? e : addDays(ARCHIVE_CUTOFF, -1), model: 'era5' });
     if (e >= ARCHIVE_CUTOFF) segs.push({ base: FORECAST_URL, s: s > ARCHIVE_CUTOFF ? s : ARCHIVE_CUTOFF, e, model });
     return segs;
   }
-  const segName = (seg) => (seg.base === ARCHIVE_URL ? 'ERA5' : modelSel.querySelector(`option[value="${seg.model}"]`)?.textContent || seg.model);
+  const segName = (seg) => (seg.base === ARCHIVE_URL ? 'ERA5' : seg.model === VT_MODEL ? (seg.base === HIST_URL ? 'ICON global (historical forecast)' : 'ICON global') : modelSel.querySelector(`option[value="${seg.model}"]`)?.textContent || seg.model);
 
   // ส่งคำขอทีละชุด (ไม่เกิน CH จุด) พร้อมกัน 3 คำขอ คืนผลเรียงตามลำดับจุด
   async function requestPoints(points, seg, extra, CH, onProgress) {
@@ -446,7 +456,9 @@
   // ใช้ได้กับทุกแบบจำลอง รวมถึงกริดไม่สม่ำเสมอ ผลเก็บไว้ในเบราว์เซอร์ ครั้งต่อไปไม่ต้องถามใหม่
   // แบบจำลองที่กริดเป็นตารางสม่ำเสมอ จุดกลางช่องอยู่ที่ผลคูณของระยะกริด (ตรวจจากพิกัดที่ Open-Meteo ตอบกลับ)
   // → คำนวณช่องกริดและน้ำหนักในเบราว์เซอร์ได้เลย ไม่ต้องส่งคำขอ ส่วน GFS (ละติจูดไม่สม่ำเสมอ) และ best match ต้องถาม Open-Meteo
-  const REGULAR_GRID = { era5: 0.25, ecmwf_ifs025: 0.25, icon_seamless: 0.125, gem_seamless: 0.15, jma_seamless: 0.5 };
+  // หมายเหตุ: ICON ในไทย (icon_seamless = icon_global) เป็นกริดสามเหลี่ยม ~13 กม. ไม่ใช่ตาราง 0.125° (Open-Meteo ตอบพิกัดไม่ลงตาราง)
+  // จึงต้องหาช่องกริดด้วยการถาม Open-Meteo เหมือน GFS/best match
+  const REGULAR_GRID = { era5: 0.25, ecmwf_ifs025: 0.25, gem_seamless: 0.15, jma_seamless: 0.5 };
   function regularCells(a, d) {
     const [x0, y0, x1, y1] = a.bbox;
     const aDeg = a.km2 / (111.32 * 111.32 * Math.cos((((y0 + y1) / 2) * Math.PI) / 180));
@@ -502,9 +514,11 @@
   // mode '0707' = ฝนรายชั่วโมงรวมเอง 07:00 น. วัน D ถึง 07:00 น. วัน D+1 (ตั้งชื่อตามวันเริ่ม D แบบ ventusky_rain.py)
   // pm 'uniform' = จุดสม่ำเสมอ ~60 จุด น้ำหนักเท่ากัน · 'model' = จุดกริดจริงของแบบจำลอง ถ่วงตามสัดส่วนพื้นที่ในขอบเขต
   async function calc(auto) {
-    const start = dStart.value, end = dEnd.value, model = modelSel.value, mode = dayMode(), pm = pointMode();
+    const vt = isVt();
+    const start = dStart.value, end = dEnd.value, model = vt ? VT_MODEL : modelSel.value, mode = vt ? '0707' : dayMode(), pm = pointMode();
     if (!state.selected.length) { setStatus('เลือกพื้นที่อย่างน้อย 1 พื้นที่ก่อน', true); return; }
     if (!start || !end || start > end) { setStatus('ช่วงวันที่ไม่ถูกต้อง', true); return; }
+    if (vt && start < VT_MIN) { setStatus(`โหมดตรงกับ Ventusky (ICON) มีข้อมูลตั้งแต่ ${thDate(VT_MIN, true)}`, true); return; }
     if (end > dEnd.max) { setStatus(`พยากรณ์ได้ถึงวันฝน ${thDate(dEnd.max, true)}${mode === '0707' ? ' (07–07 น. ต้องใช้ข้อมูลถึงเช้าวันถัดไป)' : ''}`, true); return; }
     if (dayDiff(start, end) > 731) { setStatus('ช่วงวันที่ยาวเกิน 2 ปี กรุณาลดช่วง', true); return; }
     state.ran = true;
@@ -520,6 +534,9 @@
     const btn = $('calc'); btn.disabled = true;
     try {
       const acc = new Map(ids.map((id) => [id, {}])); // id → {วัน: {s, n}}
+      // โหมดตรงกับ Ventusky: รวมรายชั่วโมงเป็นช่วง 3 ชม. แบบภาพฝน 3 ชม. ของ Ventusky
+      // (ภาพเวลา T UTC = ฝน 3 ชม. ก่อน T, T = 03, 06, …, 24 UTC) → id → {ชั่วโมง UTC ที่สิ้นสุดช่วง (นับจาก epoch): {s, n}}
+      const acc3 = new Map(ids.map((id) => [id, {}]));
       const show = new Map(); // id → จุดที่แสดงบนแผนที่ (ช่วงข้อมูลที่ครอบคลุมหลายวันที่สุด)
       for (const [si, seg] of segs.entries()) {
         const part = segs.length > 1 ? ` · ช่วง ${si + 1}/${segs.length} (${segName(seg)})` : '';
@@ -553,6 +570,11 @@
             S.forEach((o, i) => { const v = o[ts]; if (v != null) { s += v * m.w[i]; w += m.w[i]; } });
             const c = A[day] || (A[day] = { s: 0, n: 0 });
             if (w > 0) { c.s += s / w; c.n++; }
+            if (vt && w > 0) {
+              const hEnd = Math.ceil((Date.parse(ts + ':00Z') / 3600e3 - 7) / 3) * 3; // ts เป็นเวลาไทย → UTC แล้วปัดขึ้นเป็นขอบ 3 ชม.
+              const b = acc3.get(id)[hEnd] || (acc3.get(id)[hEnd] = { s: 0, n: 0 });
+              b.s += s / w; b.n++;
+            }
           }
           const totals = S.map((o) => Object.keys(o).reduce((t, ts) => (inRange(dayOf(ts)) ? t + (o[ts] || 0) : t), 0));
           const prev = show.get(id);
@@ -566,15 +588,22 @@
         const valid = avg.filter((v) => v != null);
         let maxI = -1; avg.forEach((v, i) => { if (v != null && (maxI < 0 || v > avg[maxI])) maxI = i; });
         const total = valid.reduce((s, v) => s + v, 0);
-        results.set(id, {
-          key, model, mode, pm, dates, avg, total,
+        // ช่วง 3 ชม. ที่ครบ 3 ชั่วโมง → { day: วันฝน 07–07 น., h: ชั่วโมง UTC ที่สิ้นสุด (3…24 ของวันนั้น), t: เวลาภาพ Ventusky, v }
+        const p3h = vt ? Object.entries(acc3.get(id)).filter(([, b]) => b.n === 3).map(([hEnd, b]) => {
+          const ms = +hEnd * 3600e3, day = new Date(ms - 3600e3).toISOString().slice(0, 10), h = Math.round((ms - Date.parse(day + 'T00:00:00Z')) / 3600e3);
+          return { day, h, t: new Date(ms).toISOString().slice(0, 13).replace(/-/g, '').replace('T', '/') + '00', v: b.s };
+        }).filter((f) => inRange(f.day)).sort((x, y) => (x.t < y.t ? -1 : 1)) : null;
+        const res = {
+          key, model, mode, pm, dates, avg, total, method: vt ? 'vt' : 'api', p3h,
           pts: sh.pts, ptW: sh.w, ptTotals: sh.totals, ptSeg: segName(sh.seg), ptPartial: segs.length > 1, n: sh.pts.length,
           mean: valid.length ? total / valid.length : null,
           max: maxI >= 0 ? avg[maxI] : null, maxDate: maxI >= 0 ? dates[maxI] : null,
           wet: valid.filter((v) => v >= 1).length, missing: avg.length - valid.length,
           ptMin: Math.min(...sh.totals), ptMax: Math.max(...sh.totals),
           volume: (total / 1000) * a.km2, // ล้าน ลบ.ม. (มม./1000 × ตร.กม. × 10^6 ÷ 10^6)
-        });
+        };
+        results.set(id, res);
+        if (vt) byMethod.vt.set(id, res);
       }
       const src = segs.map(segName).join(' + ') + (pm === 'model' ? ' · จุดกริดจริงของแบบจำลอง' : ' · จุดสม่ำเสมอ');
       setStatus(`คำนวณแล้ว ${ids.length} พื้นที่ · ${thDate(start, true)} – ${thDate(end, true)} · วันฝน ${MODE_LABEL[mode]} · ${src}${gridMismatch ? ` · ⚠ ${gridMismatch} จุดไม่ตรงช่องกริดของแบบจำลอง` : ''}`, gridMismatch > 0);
@@ -593,7 +622,9 @@
   // ---------- วิธีภาพ Ventusky (แบบเดียวกับ trackflood/scripts/ventusky_rain.py) ----------
   // จับภาพแท็บนี้ (Screen Capture API) ทีละช่วง 3 ชม. → เทียบสีกับแถบสีฝนของ Ventusky → มม. → median filter → เฉลี่ยในขอบเขต
   // "วัน" = 8 ภาพที่ 00,03,…,21 UTC ของวันนั้น (07:00, 10:00, …, 04:00 น. เวลาไทย) เหมือน ventusky_rain.py
-  const isApi = () => $('source').value === 'api';
+  const isApi = () => $('source').value !== 'image';
+  const isVt = () => $('source').value === 'vt';
+  const byMethod = { image: new Map(), vt: new Map() }; // ผลล่าสุดของแต่ละวิธี ไว้เทียบภาพ Ventusky กับ ICON
   const STOPS = [ // แถบสีฝนของ Ventusky (มม.) — ค่าเดียวกับ STOPS ใน ventusky_rain.py
     [0.1, [88, 84, 111]], [0.2, [89, 85, 135]], [0.5, [73, 102, 170]], [1, [68, 151, 169]],
     [2, [80, 181, 97]], [4, [142, 203, 73]], [6, [204, 216, 60]], [8, [217, 179, 61]],
@@ -650,12 +681,14 @@
     const start = dStart.value, end = dEnd.value, ids = state.selected.slice();
     if (!ids.length) { setStatus('เลือกพื้นที่อย่างน้อย 1 พื้นที่ก่อน', true); return; }
     if (!start || !end || start > end) { setStatus('ช่วงวันที่ไม่ถูกต้อง', true); return; }
-    if (end > VT_MAX) { setStatus(`Ventusky มีภาพถึง ${thDate(VT_MAX, true)}`, true); return; }
+    if (end >= VT_MAX) { setStatus(`Ventusky มีภาพถึง ${thDate(VT_MAX, true)} (วันฝน 07–07 น. ต้องใช้ภาพเช้าวันถัดไป)`, true); return; }
     if (dayDiff(start, end) > 30) { setStatus('วิธีภาพทำได้ครั้งละไม่เกิน 31 วัน (240 ภาพ) กรุณาลดช่วง', true); return; }
     if (!navigator.mediaDevices?.getDisplayMedia) { setStatus('เบราว์เซอร์นี้จับภาพหน้าจอไม่ได้ ใช้ Chrome หรือ Edge บนคอมพิวเตอร์', true); return; }
     const wait = Math.max(2, Math.min(30, +$('cap-wait').value || 6));
     const days = []; for (let d = start; d <= end; d = addDays(d, 1)) days.push(d);
-    const times = days.flatMap((d) => [0, 3, 6, 9, 12, 15, 18, 21].map((h) => ({ day: d, t: `${d.replace(/-/g, '')}/${String(h).padStart(2, '0')}00`, h })));
+    // ภาพ "ฝน 3 ชม." ของ Ventusky ที่เวลา T = ฝนสะสม 3 ชม. ก่อนเวลา T (ตามคำอธิบายชั้นข้อมูลของ Ventusky)
+    // → วันฝน 07–07 น. (00–24 UTC) ของวัน D = ภาพ 03, 06, …, 21 UTC ของวัน D และ 00 UTC ของวัน D+1 (h = 24)
+    const times = days.flatMap((d) => [3, 6, 9, 12, 15, 18, 21, 24].map((h) => ({ day: d, t: h === 24 ? `${addDays(d, 1).replace(/-/g, '')}/0000` : `${d.replace(/-/g, '')}/${String(h).padStart(2, '0')}00`, h })));
     setStatus(`เลือกแท็บนี้ ("แท็บนี้"/"This tab") ในหน้าต่างแชร์หน้าจอ แล้วกดแชร์ · ${times.length} ภาพ ใช้เวลาราว ${Math.ceil((times.length * (wait + 2)) / 60)} นาที`);
 
     let stream;
@@ -742,7 +775,8 @@
         const shot = await new Promise((ok) => full.toBlob(ok, 'image/png'));
         if (shot) shots.push({ t, blob: shot });
         const per = (Date.now() - t0) / (i + 1), left = Math.ceil(((times.length - i - 1) * per) / 60000);
-        setStatus(`จับภาพ ${i + 1}/${times.length} · ${thDate(day)} ${String((h + 7) % 24).padStart(2, '0')}:00 น. · เหลือราว ${left} นาที (ห้ามเลื่อน/สลับแท็บระหว่างนี้)`);
+        const tTh = new Date(Date.parse(day + 'T00:00:00Z') + (h + 7) * 3600e3).toISOString();
+        setStatus(`จับภาพ ${i + 1}/${times.length} · ฝน 3 ชม. ถึง ${thDate(tTh.slice(0, 10))} ${tTh.slice(11, 13)}:00 น. (วันฝน ${thDate(day)}) · เหลือราว ${left} นาที (ห้ามเลื่อน/สลับแท็บระหว่างนี้)`);
       }
     } finally {
       stream.getTracks().forEach((tr) => tr.stop());
@@ -822,7 +856,7 @@
       const valid = avg.filter((v) => v != null), total = valid.reduce((x, v) => x + v, 0);
       let maxI = -1; avg.forEach((v, i) => { if (v != null && (maxI < 0 || v > avg[maxI])) maxI = i; });
       let pmin = Infinity, pmax = 0; for (let i = 0; i < N; i++) if (m[i]) { if (s[i] < pmin) pmin = s[i]; if (s[i] > pmax) pmax = s[i]; }
-      results.set(id, {
+      const res = {
         key, method: 'image', model: 'ventusky', mode: '0707', dates: capDays, avg, counts, ptTotals: [], total, n,
         frames3h: frames.map((f, i) => ({ day: f.day, h: f.h, v: per3h[a][i] })),
         mean: valid.length ? total / valid.length : null,
@@ -830,27 +864,58 @@
         wet: valid.filter((v) => v >= 1).length, missing: 0,
         ptMin: n ? pmin : null, ptMax: pmax, volume: (total / 1000) * area.km2,
         zoom: view.zoom, ds,
-      });
+      };
+      results.set(id, res); byMethod.image.set(id, res);
     });
     state.ran = true;
     setStatus(`คำนวณจากภาพ Ventusky แล้ว ${ids.length} พื้นที่ · ${frames.length} ภาพ (${capDays.length} วัน) · ซูม ${view.zoom}${ds > 1 ? ` · ย่อภาพ 1/${ds}` : ''}${capAbort ? ' · หยุดก่อนครบ' : ''}`);
     renderList(); draw(); renderResults();
   }
+  let prevModel = modelSel.value;
   function applySource() {
-    const img = !isApi();
-    modelSel.disabled = img;
-    $('day-mode').disabled = img;
+    const img = !isApi(), vt = isVt();
+    // โหมดตรงกับ Ventusky ล็อกแบบจำลองเป็น ICON global และวันฝน 07–07 น. (ประกอบจากช่วง 3 ชม. ของ Ventusky ได้พอดี)
+    if (vt) { if (modelSel.value !== VT_MODEL) prevModel = modelSel.value; modelSel.value = VT_MODEL; }
+    else if (modelSel.value === VT_MODEL) modelSel.value = prevModel === VT_MODEL ? 'best_match' : prevModel;
+    modelSel.disabled = img || vt;
+    $('day-mode').disabled = img || vt;
     $('pt-mode').disabled = img;
-    if (img) { $('day-mode').value = '0707'; applyModeLimits(); }
+    if (img || vt) { $('day-mode').value = '0707'; applyModeLimits(); }
+    if (vt) $('pt-mode').value = 'model';
+    dStart.min = vt ? VT_MIN : '1940-01-01';
     $('wait-grp').hidden = !img;
     $('calc').textContent = img ? 'จับภาพและคำนวณ' : 'คำนวณฝนเฉลี่ย';
-    $('method-api').hidden = img; $('method-img').hidden = !img;
+    $('method-api').hidden = img || vt; $('method-img').hidden = !img; $('method-vt').hidden = !vt;
     draw();
   }
   $('source').addEventListener('change', applySource);
 
   // ---------- แสดงผล ----------
-  const currentKey = () => isApi() ? `${dStart.value}|${dEnd.value}|${modelSel.value}|${dayMode()}|${pointMode()}` : `${dStart.value}|${dEnd.value}|image|0707`;
+  const currentKey = () => isApi() ? `${dStart.value}|${dEnd.value}|${isVt() ? VT_MODEL : modelSel.value}|${isVt() ? '0707' : dayMode()}|${pointMode()}` : `${dStart.value}|${dEnd.value}|image|0707`;
+  // เทียบผลวิธีภาพ Ventusky กับ ICON แบบ Ventusky ของพื้นที่เดียวกัน (เฉพาะวัน/ช่วง 3 ชม. ที่มีทั้งสองวิธี)
+  function compareOf(id) {
+    const im = byMethod.image.get(id), ic = byMethod.vt.get(id);
+    if (!im || !ic) return null;
+    let si = 0, sc = 0, nd = 0;
+    im.dates.forEach((d, i) => { const j = ic.dates.indexOf(d); if (j >= 0 && im.avg[i] != null && ic.avg[j] != null && im.counts[i] === 8) { si += im.avg[i]; sc += ic.avg[j]; nd++; } });
+    const m3 = new Map(ic.p3h.map((f) => [f.day + '|' + f.h, f.v])), pr = [];
+    for (const f of im.frames3h) { const v = m3.get(f.day + '|' + f.h); if (v != null) pr.push([f.v, v]); }
+    let r = null;
+    if (pr.length >= 3) {
+      const n = pr.length, mx = pr.reduce((t, p) => t + p[0], 0) / n, my = pr.reduce((t, p) => t + p[1], 0) / n;
+      let sxy = 0, sxx = 0, syy = 0; for (const [x, y] of pr) { sxy += (x - mx) * (y - my); sxx += (x - mx) ** 2; syy += (y - my) ** 2; }
+      r = sxx > 0 && syy > 0 ? sxy / Math.sqrt(sxx * syy) : null;
+    }
+    const mae = pr.length ? pr.reduce((t, [x, y]) => t + Math.abs(x - y), 0) / pr.length : null;
+    return nd || pr.length ? { img: si, icon: sc, nd, n3: pr.length, r, mae } : null;
+  }
+  function cmpKpi(id) {
+    const c = id && compareOf(id);
+    if (!c) return [];
+    const pct = c.img > 0 ? ((c.icon - c.img) / c.img) * 100 : null;
+    return [['เทียบ ภาพ Ventusky / ICON', `${fmt(c.img)} / ${fmt(c.icon)}<small>มม.</small>`,
+      `${c.nd} วันที่มีทั้งสองวิธี${pct != null ? ` · ICON ${pct >= 0 ? '+' : ''}${fmt(pct, 0)}%` : ''} · 3 ชม. ${c.n3} ช่วง r = ${c.r == null ? '–' : c.r.toFixed(2)} · ต่างเฉลี่ย ${fmt(c.mae, 2)} มม.`]];
+  }
   function renderResults() {
     const has = state.selected.filter((id) => results.has(id));
     $('csv').disabled = !has.length;
@@ -865,7 +930,7 @@
       act.method === 'image'
         ? ['ช่วงค่าฝนสะสมรายพิกเซล', `${fmt(act.ptMin, 0)}–${fmt(act.ptMax, 0)}<small>มม.</small>`, `ภาพ Ventusky ${act.frames3h.length} ภาพ · ${act.n.toLocaleString('th-TH')} พิกเซล (ซูม ${act.zoom})`]
         : ['ช่วงค่าฝนสะสมรายจุด', `${fmt(act.ptMin, 0)}–${fmt(act.ptMax, 0)}<small>มม.</small>`, act.pm === 'model' ? `จุดกริดจริงของ ${esc(act.ptSeg)} ${act.n} จุด ถ่วงตามพื้นที่${act.ptPartial ? ' (เฉพาะช่วงข้อมูลนี้)' : ''}` : `จากจุดกริด ${act.n} จุด (ห่าง ~${a.spacing.toFixed(2)}°)`],
-    ].map(([l, v, n]) => `<div class="kpi" style="border-left-color:${colorOf(state.active)}"><span class="lbl">${l}</span><span class="val">${v}</span><span class="note">${n}</span></div>`).join('')
+    ].concat(cmpKpi(state.active)).map(([l, v, n]) => `<div class="kpi" style="border-left-color:${colorOf(state.active)}"><span class="lbl">${l}</span><span class="val">${v}</span><span class="note">${n}</span></div>`).join('')
       : `<div class="kpi" style="grid-column:1/-1"><span class="lbl">${state.selected.length ? 'กด "คำนวณฝนเฉลี่ย" เพื่อดึงข้อมูลฝนของพื้นที่ที่เลือก' : 'เลือกพื้นที่จากแถบค้นหาด้านขวา หรือคลิกบนแผนที่ แล้วกด "คำนวณฝนเฉลี่ย"'}</span></div>`;
     renderChart();
     // ตาราง
@@ -875,7 +940,7 @@
         state.selected.map((id) => {
           const x = byId.get(id), r = results.get(id), stale = r && r.key !== currentKey();
           const sub = x.kind === 'sub' ? ` <span class="hint">(${esc(x.parent)})</span>` : '';
-          return `<tr data-id="${id}" class="${id === state.active ? 'active' : ''}"><td><i style="background:${colorOf(id)}"></i>${esc(x.name)}${sub}</td><td>${KIND_LABEL[x.kind]}</td><td class="num">${fmt(x.km2, 0)}</td><td class="num">${r ? r.n.toLocaleString('th-TH') : pointMode() === 'model' && isApi() ? '–' : gridPoints(x).length}</td><td>${r ? (r.method === 'image' ? 'ภาพ Ventusky' : 'Open-Meteo' + (r.pm === 'model' ? ' (กริดแบบจำลอง)' : '')) + ' · ' + MODE_LABEL[r.mode] : '–'}</td>` +
+          return `<tr data-id="${id}" class="${id === state.active ? 'active' : ''}"><td><i style="background:${colorOf(id)}"></i>${esc(x.name)}${sub}</td><td>${KIND_LABEL[x.kind]}</td><td class="num">${fmt(x.km2, 0)}</td><td class="num">${r ? r.n.toLocaleString('th-TH') : pointMode() === 'model' && isApi() ? '–' : gridPoints(x).length}</td><td>${r ? (r.method === 'image' ? 'ภาพ Ventusky' : r.method === 'vt' ? 'ICON แบบ Ventusky' + (r.pm === 'model' ? ' (กริดแบบจำลอง)' : '') : 'Open-Meteo' + (r.pm === 'model' ? ' (กริดแบบจำลอง)' : '')) + ' · ' + MODE_LABEL[r.mode] : '–'}</td>` +
             (r ? `<td class="num"><b>${fmt(r.total)}</b>${stale ? ' <span class="hint" title="ค่าจากช่วงวันที่/แบบจำลองก่อนหน้า">*</span>' : ''}</td><td class="num">${fmt(r.mean)}</td><td class="num">${fmt(r.max)}</td><td>${r.maxDate ? thDate(r.maxDate, true) : '–'}</td><td class="num">${fmt(r.volume, r.volume < 10 ? 2 : 0)}</td>`
               : '<td class="num" colspan="5" style="color:var(--muted)">ยังไม่คำนวณ</td>') + '</tr>';
         }).join('') + '</tbody>';
@@ -914,6 +979,13 @@
     });
     const ti = r.dates.findIndex((d) => isForecast(d, r.mode)); // วันฝนแรกที่ยังไม่จบ = เส้น "ตอนนี้"
     if (ti >= 0) s += `<line class="today" x1="${L + bw * ti}" x2="${L + bw * ti}" y1="${T}" y2="${T + ih}"/>`;
+    // จุดเทียบ: ผลอีกวิธีของพื้นที่เดียวกัน (ภาพ Ventusky ↔ ICON แบบ Ventusky)
+    const other = r.method === 'image' ? byMethod.vt.get(state.active) : r.method === 'vt' ? byMethod.image.get(state.active) : null;
+    $('cmp-legend').hidden = !other;
+    if (other) {
+      $('cmp-legend').lastChild.textContent = r.method === 'image' ? 'ICON แบบ Ventusky (Open-Meteo)' : 'ภาพ Ventusky เทียบสี';
+      r.dates.forEach((d, i) => { const j = other.dates.indexOf(d), v = j >= 0 ? other.avg[j] : null; if (v != null) s += `<circle class="cmp" cx="${(L + bw * i + bw / 2).toFixed(1)}" cy="${y(Math.min(v, ymax)).toFixed(1)}" r="4"/>`; });
+    }
     let cum = 0;
     s += `<path class="cum" d="${r.avg.map((v, i) => { cum += v || 0; return `${i ? 'L' : 'M'}${(L + bw * i + bw / 2).toFixed(1)} ${yc(cum).toFixed(1)}`; }).join('')}"/>`;
     chartSvg.setAttribute('viewBox', `0 0 ${W} ${H}`);
@@ -925,7 +997,7 @@
     if (!g || !r) { chartTip.hidden = true; return; }
     const i = +g.dataset.i, d = r.dates[i];
     const cum = r.avg.slice(0, i + 1).reduce((s, v) => s + (v || 0), 0);
-    chartTip.innerHTML = `<b>วันฝน ${thDate(d, true)}</b>${isForecast(d, r.mode) ? ' (มีส่วนที่เป็นพยากรณ์)' : ''}<br><span style="color:var(--muted)">${periodText(d, r.mode)}</span><br>ฝนเฉลี่ย ${fmt(r.avg[i])} มม. · สะสม ${fmt(cum)} มม.`;
+    chartTip.innerHTML = `<b>วันฝน ${thDate(d, true)}</b>${isForecast(d, r.mode) ? ' (มีส่วนที่เป็นพยากรณ์)' : ''}<br><span style="color:var(--muted)">${periodText(d, r.mode)}</span><br>ฝนเฉลี่ย ${fmt(r.avg[i])} มม. · สะสม ${fmt(cum)} มม.${(() => { const o = r.method === 'image' ? byMethod.vt.get(state.active) : r.method === 'vt' ? byMethod.image.get(state.active) : null; const j = o ? o.dates.indexOf(d) : -1; return j >= 0 && o.avg[j] != null ? `<br>${o.method === 'image' ? 'ภาพ Ventusky' : 'ICON แบบ Ventusky'} ${fmt(o.avg[j])} มม.` : ''; })()}`;
     const box = $('chart').getBoundingClientRect();
     chartTip.hidden = false;
     const x = e.clientX - box.left;
@@ -955,17 +1027,22 @@
     rows.push(['area_km2', '', ...ids.map((id) => byId.get(id).km2.toFixed(1))].join(','));
     rows.push(['grid_points', '', ...ids.map((id) => results.get(id).n)].join(','));
     rows.push(['rain_day', q(MODE_LABEL[mode]), ...ids.map(() => '')].join(','));
-    rows.push(['source', '', ...ids.map((id) => q(results.get(id).method === 'image' ? 'Ventusky image (color matching)' : `Open-Meteo ${results.get(id).model}`))].join(','));
-    // วิธีภาพ: แนบค่ารายภาพ 3 ชม. (เหมือน rain_3h_*.csv ของสคริปต์)
-    const imgIds = ids.filter((id) => results.get(id).method === 'image');
-    if (imgIds.length) {
-      rows.push('', ['start (Thai)', 'end (Thai)', ...imgIds.map((id) => q(`${byId.get(id).name} 3h (mm)`))].join(','));
-      const ref = results.get(imgIds[0]).frames3h;
-      ref.forEach((f, i) => {
-        const e = new Date(Date.parse(f.day + 'T00:00:00Z') + (f.h + 7) * 3600e3), s = new Date(e - 3 * 3600e3);
-        const iso = (d) => d.toISOString().slice(0, 16).replace('T', ' ');
-        rows.push([iso(s), iso(e), ...imgIds.map((id) => results.get(id).frames3h[i]?.v.toFixed(2) ?? '')].join(','));
-      });
+    rows.push(['source', '', ...ids.map((id) => q(results.get(id).method === 'image' ? 'Ventusky image (color matching)' : results.get(id).method === 'vt' ? 'Open-Meteo icon_global (Ventusky-match, 3h bins)' : `Open-Meteo ${results.get(id).model}`))].join(','));
+    // ค่ารายช่วง 3 ชม. (ตรงกับภาพฝน 3 ชม. ของ Ventusky): ภาพเทียบสี และ/หรือ ICON แบบ Ventusky ของทุกพื้นที่ที่มี
+    const cols3 = [];
+    for (const id of ids) {
+      const im = byMethod.image.get(id), ic = byMethod.vt.get(id), nm = byId.get(id).name;
+      if (im) cols3.push({ h: q(`${nm} Ventusky image 3h (mm)`), m: new Map(im.frames3h.map((f) => [f.day + '|' + f.h, f.v])) });
+      if (ic) cols3.push({ h: q(`${nm} ICON 3h (mm)`), m: new Map(ic.p3h.map((f) => [f.day + '|' + f.h, f.v])) });
+    }
+    if (cols3.length) {
+      const keys = [...new Set(cols3.flatMap((c) => [...c.m.keys()]))].sort((a, b) => { const [da, ha] = a.split('|'), [db, hb] = b.split('|'); return da === db ? ha - hb : da < db ? -1 : 1; });
+      rows.push('', ['start (Thai)', 'end (Thai)', 'ventusky_t (UTC, end)', ...cols3.map((c) => c.h)].join(','));
+      const iso = (d) => d.toISOString().slice(0, 16).replace('T', ' ');
+      for (const k of keys) {
+        const [day, h] = k.split('|'), e = new Date(Date.parse(day + 'T00:00:00Z') + (+h + 7) * 3600e3), st = new Date(e - 3 * 3600e3), tu = new Date(e - 7 * 3600e3);
+        rows.push([iso(st), iso(e), tu.toISOString().slice(0, 13).replace(/-/g, '').replace('T', '/') + '00', ...cols3.map((c) => (c.m.has(k) ? c.m.get(k).toFixed(2) : ''))].join(','));
+      }
     }
     const blob = new Blob(['﻿' + rows.join('\r\n')], { type: 'text/csv;charset=utf-8' });
     const url = URL.createObjectURL(blob), link = document.createElement('a');
